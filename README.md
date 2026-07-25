@@ -50,7 +50,7 @@ Permite a los usuarios de tarjetas gráficas **NVIDIA**, **AMD** e **Intel** mod
 sudo pacman -S python-pyside6 xxd
 
 # Clona el repositorio
-git clone https://github.com/tu_usuario/linux-cru.git
+git clone https://github.com/Spicywonda/linux-cru.git
 cd linux-cru
 
 # Ejecuta la aplicación
@@ -64,7 +64,7 @@ sudo apt update
 sudo apt install python3-pyside6 xxd
 
 # Clona y ejecuta
-git clone https://github.com/tu_usuario/linux-cru.git
+git clone https://github.com/Spicywonda/linux-cru.git
 cd linux-cru
 python3 app.py
 ```
@@ -72,7 +72,7 @@ python3 app.py
 ### Instalación en Fedora / RHEL
 ```bash
 sudo dnf install python3-pyside6 xxd
-git clone https://github.com/tu_usuario/linux-cru.git
+git clone https://github.com/Spicywonda/linux-cru.git
 cd linux-cru
 python3 app.py
 ```
