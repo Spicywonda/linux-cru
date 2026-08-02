@@ -32,6 +32,10 @@ venv.bak/
 .idea/
 *.swp
 *.swo
+.DS_Store
+.coverage
+.pytest_cache/
+.ruff_cache/
 
 # Output binaries / Temp files
 *.bin

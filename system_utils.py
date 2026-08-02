@@ -1,204 +1,282 @@
-import os
+"""Linux connector discovery and safe initramfs installer generation."""
+
+from __future__ import annotations
+
+import base64
 import glob
+import os
+import platform
 import re
 import shutil
-import subprocess
 
-def get_clean_connector_name(path_name):
-    # E.g. "card0-HDMI-A-1" -> "HDMI-A-1"
-    # E.g. "card1-DP-2" -> "DP-2"
-    match = re.match(r'^card\d+-(.+)$', path_name)
-    if match:
-        return match.group(1)
-    return path_name
+CONNECTOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
-def detect_monitors():
-    monitors = []
+
+def get_clean_connector_name(path_name: str) -> str:
+    match = re.match(r"^(card\d+)-(.+)$", path_name)
+    return match.group(2) if match else path_name
+
+
+def get_card_name(path_name: str) -> str:
+    match = re.match(r"^(card\d+)-", path_name)
+    return match.group(1) if match else "card?"
+
+
+def detect_monitors() -> list[dict]:
+    """Return DRM connectors without collapsing same-named ports on two GPUs."""
+
     drm_path = "/sys/class/drm"
-    if not os.path.exists(drm_path):
-        # We might be on non-Linux, return some mock data for development/testing
+    if platform.system() != "Linux" or not os.path.isdir(drm_path):
         return get_mock_monitors()
 
-    # Find all card directories that represent connectors
-    paths = glob.glob(os.path.join(drm_path, "card*-*"))
-    seen_connectors = set()
-
-    for path in sorted(paths):
-        dir_name = os.path.basename(path)
-        connector_id = get_clean_connector_name(dir_name)
-        
-        # Avoid duplicates from multi-GPU setups mapping same physical connector names
-        if connector_id in seen_connectors:
+    monitors: list[dict] = []
+    for path in sorted(glob.glob(os.path.join(drm_path, "card*-*"))):
+        directory = os.path.basename(path)
+        connector = get_clean_connector_name(directory)
+        if not CONNECTOR_RE.fullmatch(connector):
             continue
-            
-        status_path = os.path.join(path, "status")
-        edid_path = os.path.join(path, "edid")
-        
+
         connected = False
-        if os.path.exists(status_path):
-            try:
-                with open(status_path, "r") as f:
-                    connected = (f.read().strip() == "connected")
-            except Exception:
-                pass
-                
+        try:
+            with open(os.path.join(path, "status"), encoding="utf-8") as handle:
+                connected = handle.read().strip() == "connected"
+        except (FileNotFoundError, PermissionError, OSError):
+            pass
+
         edid_bytes = b""
-        if os.path.exists(edid_path):
-            try:
-                with open(edid_path, "rb") as f:
-                    edid_bytes = f.read()
-            except Exception:
-                pass
-                
-        # Only include if connected or if we have an EDID
-        if connected or len(edid_bytes) > 0:
-            seen_connectors.add(connector_id)
-            monitors.append({
-                'connector': connector_id,
-                'sys_path': path,
-                'connected': connected,
-                'edid_bytes': edid_bytes
-            })
-            
-    # If no monitors found (e.g. running in sandbox or VM), add mock
-    if not monitors:
-        return get_mock_monitors()
-        
+        try:
+            with open(os.path.join(path, "edid"), "rb") as handle:
+                edid_bytes = handle.read()
+        except (FileNotFoundError, PermissionError, OSError):
+            pass
+
+        if connected or edid_bytes:
+            card = get_card_name(directory)
+            monitors.append(
+                {
+                    "connector": connector,
+                    "card": card,
+                    "display_name": f"{card} · {connector}",
+                    "sys_path": path,
+                    "connected": connected,
+                    "edid_bytes": edid_bytes,
+                }
+            )
     return monitors
 
-def get_mock_monitors():
-    # Return mock monitor structures for debugging / non-Linux host environment
+
+def get_mock_monitors() -> list[dict]:
+    """Development fixtures shown only outside Linux (for example on macOS)."""
+
     from edid_parser import EDID
-    default_edid = EDID()
-    default_bytes = default_edid.compile()
-    
+
+    default_bytes = EDID().compile()
     return [
         {
-            'connector': 'HDMI-A-1',
-            'sys_path': '/sys/class/drm/card0-HDMI-A-1',
-            'connected': True,
-            'edid_bytes': default_bytes
+            "connector": "HDMI-A-1",
+            "card": "demo",
+            "display_name": "Demo · HDMI-A-1",
+            "sys_path": "",
+            "connected": True,
+            "edid_bytes": default_bytes,
+            "mock": True,
         },
         {
-            'connector': 'DP-1',
-            'sys_path': '/sys/class/drm/card0-DP-1',
-            'connected': True,
-            'edid_bytes': default_bytes
+            "connector": "DP-1",
+            "card": "demo",
+            "display_name": "Demo · DP-1",
+            "sys_path": "",
+            "connected": True,
+            "edid_bytes": default_bytes,
+            "mock": True,
         },
-        {
-            'connector': 'HDMI-A-2',
-            'sys_path': '/sys/class/drm/card0-HDMI-A-2',
-            'connected': False,
-            'edid_bytes': b""
-        }
     ]
 
-def parse_mkinitcpio_files(content, new_firmware_file):
-    """
-    Modifies mkinitcpio.conf FILES array to include the new firmware file.
-    E.g. FILES=(/usr/lib/firmware/edid/cru_HDMI-A-1.bin)
-    """
-    # Look for FILES=(...)
-    pattern = r'^\s*FILES\s*=\s*\((.*?)\)'
-    match = re.search(pattern, content, re.MULTILINE | re.DOTALL)
-    
-    if match:
-        files_str = match.group(1).strip()
-        files = files_str.split() if files_str else []
-        
-        # Check if already exists
-        if new_firmware_file not in files:
-            files.append(new_firmware_file)
-            
-        new_files_str = " ".join(files)
-        # Replace
-        new_line = f"FILES=({new_files_str})"
-        content = re.sub(pattern, new_line, content, flags=re.MULTILINE | re.DOTALL)
+
+def read_os_release(path: str = "/etc/os-release") -> dict[str, str]:
+    values: dict[str, str] = {}
+    try:
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                values[key] = value.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return values
+
+
+def detect_initramfs_tool() -> tuple[str, str]:
+    """Return a user-facing platform and initramfs builder description."""
+
+    if platform.system() != "Linux":
+        return platform.system(), "Preview only — apply on Linux"
+    release = read_os_release()
+    distro = release.get("PRETTY_NAME") or release.get("NAME") or "Linux"
+    if os.path.isfile("/etc/mkinitcpio.conf") and shutil.which("mkinitcpio"):
+        tool = "mkinitcpio"
+    elif shutil.which("update-initramfs"):
+        tool = "initramfs-tools"
+    elif shutil.which("dracut"):
+        tool = "dracut"
+    elif shutil.which("booster"):
+        tool = "booster"
     else:
-        # Append FILES=(file) to the end
-        content += f"\nFILES=({new_firmware_file})\n"
-        
-    return content
+        tool = "No supported initramfs builder detected"
+    return distro, tool
 
-def generate_apply_script(connector, edid_bytes):
+
+def get_boot_parameter(connector: str, firmware_filename: str | None = None) -> str:
+    if not CONNECTOR_RE.fullmatch(connector):
+        raise ValueError(f"unsafe DRM connector name: {connector!r}")
+    filename = firmware_filename or f"lcru_{connector}.bin"
+    if not CONNECTOR_RE.fullmatch(filename):
+        raise ValueError(f"unsafe firmware filename: {filename!r}")
+    return f"drm.edid_firmware={connector}:edid/{filename} video={connector}:e"
+
+
+def _validate_edid_bytes(edid_bytes: bytes) -> None:
+    if not edid_bytes or len(edid_bytes) % 128:
+        raise ValueError("EDID data must contain one or more complete 128-byte blocks")
+    declared_size = (edid_bytes[126] + 1) * 128
+    if len(edid_bytes) != declared_size:
+        raise ValueError(
+            f"EDID extension count requires {declared_size} bytes, got {len(edid_bytes)}"
+        )
+    for index in range(0, len(edid_bytes), 128):
+        if sum(edid_bytes[index : index + 128]) & 0xFF:
+            raise ValueError(f"EDID block {index // 128} has an invalid checksum")
+
+
+def generate_apply_script(connector: str, edid_bytes: bytes, card: str = "") -> str:
+    """Build a standalone, reviewable installer for major Linux initramfs tools.
+
+    Supported paths are mkinitcpio (Arch/Manjaro/EndeavourOS), initramfs-tools
+    (Debian/Ubuntu/Mint/Pop!_OS), dracut (Fedora/RHEL/openSUSE and derivatives),
+    and booster. The script returns a non-zero status instead of reporting a false
+    success when no supported builder is available.
     """
-    Generates a shell script that the user can execute to apply the custom EDID.
-    This is highly transparent and allows easy review of root modifications.
-    """
-    import tempfile
-    
-    firmware_dir = "/usr/lib/firmware/edid"
-    filename = f"cru_{connector}.bin"
-    firmware_path = os.path.join(firmware_dir, filename)
-    
-    # Escape bytes for echo or write using python
-    hex_str = edid_bytes.hex()
-    
-    script = f"""#!/bin/bash
-# LCRU System-wide Application Script
+
+    if not CONNECTOR_RE.fullmatch(connector):
+        raise ValueError(f"unsafe DRM connector name: {connector!r}")
+    _validate_edid_bytes(edid_bytes)
+    suffix = f"_{card}" if card and CONNECTOR_RE.fullmatch(card) else ""
+    filename = f"lcru_{connector}{suffix}.bin"
+    firmware_path = f"/usr/lib/firmware/edid/{filename}"
+    encoded = base64.b64encode(edid_bytes).decode("ascii")
+    boot_parameter = get_boot_parameter(connector, filename)
+
+    return f"""#!/bin/sh
+# LCRU 2 — portable EDID override installer
 # Connector: {connector}
+# Generated for: {card or "detected DRM device"}
 
+set -eu
+umask 022
+
+FIRMWARE_DIR='/usr/lib/firmware/edid'
+FIRMWARE_PATH='{firmware_path}'
+EDID_BASE64='{encoded}'
+BOOT_PARAMETER='{boot_parameter}'
+
+log() {{ printf '%s\n' "[LCRU] $*"; }}
+fail() {{ printf '%s\n' "[LCRU] ERROR: $*" >&2; exit 1; }}
+
+[ "$(id -u)" -eq 0 ] || fail 'Run this installer as root (sudo or pkexec).'
+command -v base64 >/dev/null 2>&1 || fail 'The base64 utility is required.'
+command -v install >/dev/null 2>&1 || fail 'The install utility is required.'
+
+log 'Validating and installing the EDID firmware...'
+mkdir -p "$FIRMWARE_DIR"
+TEMP_EDID="$(mktemp "$FIRMWARE_DIR/.lcru-edid.XXXXXX")"
+cleanup() {{ rm -f "$TEMP_EDID"; }}
+trap cleanup EXIT HUP INT TERM
+printf '%s' "$EDID_BASE64" | base64 -d > "$TEMP_EDID" || fail 'Could not decode EDID data.'
+[ "$(wc -c < "$TEMP_EDID" | tr -d ' ')" -ge 128 ] || fail 'Decoded EDID is incomplete.'
+if [ -e "$FIRMWARE_PATH" ] && [ ! -e "$FIRMWARE_PATH.lcru-backup" ]; then
+    cp -p "$FIRMWARE_PATH" "$FIRMWARE_PATH.lcru-backup"
+fi
+install -m 0644 "$TEMP_EDID" "$FIRMWARE_PATH"
+
+BUILDER=''
+if [ -f /etc/mkinitcpio.conf ] && command -v mkinitcpio >/dev/null 2>&1; then
+    BUILDER='mkinitcpio'
+    log 'Configuring mkinitcpio...'
+    mkdir -p /etc/mkinitcpio.conf.d
+    printf '%s\n' \
+        '# Managed by LCRU — include every LCRU EDID override.' \
+        'FILES+=(/usr/lib/firmware/edid/lcru_*.bin)' \
+        > /etc/mkinitcpio.conf.d/90-lcru-edid.conf
+    mkinitcpio -P
+elif command -v update-initramfs >/dev/null 2>&1; then
+    BUILDER='initramfs-tools'
+    log 'Configuring initramfs-tools...'
+    mkdir -p /etc/initramfs-tools/hooks
+    cat > /etc/initramfs-tools/hooks/lcru-edid <<'LCRU_HOOK'
+#!/bin/sh
 set -e
+PREREQ=""
+prereqs() {{ printf '%s\n' "$PREREQ"; }}
+case "${{1:-}}" in prereqs) prereqs; exit 0;; esac
+. /usr/share/initramfs-tools/hook-functions
+for firmware in /usr/lib/firmware/edid/lcru_*.bin; do
+    [ -e "$firmware" ] || continue
+    copy_file firmware "$firmware"
+done
+LCRU_HOOK
+    chmod 0755 /etc/initramfs-tools/hooks/lcru-edid
+    update-initramfs -u -k all
+elif command -v dracut >/dev/null 2>&1; then
+    BUILDER='dracut'
+    log 'Configuring dracut...'
+    mkdir -p /etc/dracut.conf.d
+    DRACUT_ITEMS=''
+    for firmware in /usr/lib/firmware/edid/lcru_*.bin; do
+        [ -e "$firmware" ] || continue
+        DRACUT_ITEMS="$DRACUT_ITEMS $firmware"
+    done
+    printf 'install_items+="%s "\n' "$DRACUT_ITEMS" > /etc/dracut.conf.d/90-lcru-edid.conf
+    dracut --regenerate-all --force
+elif command -v booster >/dev/null 2>&1; then
+    BUILDER='booster'
+    log 'Configuring booster...'
+    [ -e /etc/booster.yaml ] || : > /etc/booster.yaml
+    [ -e /etc/booster.yaml.lcru-backup ] || cp -p /etc/booster.yaml /etc/booster.yaml.lcru-backup
+    python3 - "$FIRMWARE_PATH" <<'LCRU_PY'
+import pathlib
+import sys
 
-echo "=== LCRU EDID Application System Wizard ==="
-if [ "$EUID" -ne 0 ]; then
-  echo "Please run this script as root (sudo)."
-  exit 1
-fi
-
-echo "1. Creating firmware directory..."
-mkdir -p {firmware_dir}
-
-echo "2. Writing modified EDID binary to {firmware_path}..."
-# Write hex string to binary file
-echo "{hex_str}" | xxd -r -p > {firmware_path}
-chmod 644 {firmware_path}
-
-echo "3. Updating /etc/mkinitcpio.conf to include EDID in initramfs..."
-if [ -f /etc/mkinitcpio.conf ]; then
-  # Create a python script to patch files
-  python3 -c '
-import re
-with open("/etc/mkinitcpio.conf", "r") as f:
-    content = f.read()
-
-pattern = r"^\\s*FILES\\s*=\\s*\\((.*?)\\)"
-match = re.search(pattern, content, re.MULTILINE | re.DOTALL)
-if match:
-    files_str = match.group(1).strip()
-    files = files_str.split() if files_str else []
-    if "{firmware_path}" not in files:
-        files.append("{firmware_path}")
-    new_files = " ".join(files)
-    content = re.sub(pattern, f"FILES=({{new_files}})", content, flags=re.MULTILINE | re.DOTALL)
+path = pathlib.Path('/etc/booster.yaml')
+firmware = sys.argv[1]
+lines = path.read_text(encoding='utf-8').splitlines()
+for index, line in enumerate(lines):
+    if line.strip().startswith('extra_files:'):
+        prefix, value = line.split(':', 1)
+        items = [item.strip() for item in value.split(',') if item.strip()]
+        if firmware not in items:
+            items.append(firmware)
+        lines[index] = prefix + ': ' + ','.join(items)
+        break
 else:
-    content += "\\nFILES=({firmware_path})\\n"
-
-with open("/etc/mkinitcpio.conf", "w") as f:
-    f.write(content)
-'
-  echo "Updated /etc/mkinitcpio.conf successfully."
+    lines.append('extra_files: ' + firmware)
+path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+LCRU_PY
+    if [ -x /usr/lib/booster/regenerate_images ]; then
+        /usr/lib/booster/regenerate_images
+    else
+        fail 'Booster is installed but /usr/lib/booster/regenerate_images is unavailable.'
+    fi
 else
-  echo "Warning: /etc/mkinitcpio.conf not found. You may not be running Arch Linux."
+    fail 'No supported initramfs builder found (mkinitcpio, initramfs-tools, ' \
+         'dracut, or booster). Firmware was installed, but initramfs was not changed.'
 fi
 
-echo "4. Regenerating initramfs images..."
-if command -v mkinitcpio >/dev/null 2>&1; then
-  mkinitcpio -P
-  echo "Initramfs regenerated successfully."
-else
-  echo "Warning: mkinitcpio command not found. Please regenerate initramfs using your distribution utility."
-fi
-
-echo "5. Bootloader instructions..."
-echo "To activate the custom EDID, append the following parameter to your kernel boot command line:"
-echo "--------------------------------------------------------"
-echo "drm.edid_firmware={connector}:edid/{filename} video={connector}:e"
-echo "--------------------------------------------------------"
-echo ""
-echo "If using GRUB, you can add this to GRUB_CMDLINE_LINUX_DEFAULT in /etc/default/grub"
-echo "and run: sudo grub-mkconfig -o /boot/grub/grub.cfg"
-echo ""
-echo "Application completed successfully! Please reboot your system."
+trap - EXIT HUP INT TERM
+cleanup
+log "Success: rebuilt initramfs with $BUILDER."
+log 'Add this exact parameter to your bootloader, then reboot:'
+printf '\n  %s\n\n' "$BOOT_PARAMETER"
+log 'Keep a known-good boot entry available in case the display rejects the mode.'
 """
-    return script

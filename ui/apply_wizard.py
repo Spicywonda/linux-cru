@@ -1,196 +1,266 @@
+from __future__ import annotations
+
 import os
+import platform
+import shutil
 import tempfile
-import subprocess
-from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, 
-                             QLabel, QPushButton, QTextEdit, 
-                             QFileDialog, QMessageBox, QTabWidget, QWidget, QGroupBox)
-from PySide6.QtCore import Qt
-from system_utils import generate_apply_script
+
+from PySide6.QtCore import QProcess, Qt
+from PySide6.QtGui import QTextCursor
+from PySide6.QtWidgets import (
+    QDialog,
+    QFileDialog,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QMessageBox,
+    QPushButton,
+    QTabWidget,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from system_utils import (
+    detect_initramfs_tool,
+    generate_apply_script,
+    get_boot_parameter,
+)
+
 
 class ApplyWizard(QDialog):
-    def __init__(self, parent=None, connector="HDMI-A-1", edid_bytes=b""):
+    def __init__(
+        self,
+        parent=None,
+        connector: str = "HDMI-A-1",
+        edid_bytes: bytes = b"",
+        card: str = "",
+    ):
         super().__init__(parent)
-        self.setWindowTitle("System Configuration Wizard")
-        self.resize(600, 480)
-        
+        self.setWindowTitle("Install EDID override")
+        self.setMinimumSize(720, 620)
         self.connector = connector
+        self.card = card
         self.edid_bytes = edid_bytes
-        
-        self.script_content = generate_apply_script(self.connector, self.edid_bytes)
-        
-        self.init_ui()
+        self.filename = f"lcru_{connector}_{card}.bin" if card else f"lcru_{connector}.bin"
+        self.boot_parameter = get_boot_parameter(connector, self.filename)
+        self.script_content = generate_apply_script(connector, edid_bytes, card)
+        self.temp_path: str | None = None
+        self.process: QProcess | None = None
+        self._build_ui()
 
-    def init_ui(self):
-        main_layout = QVBoxLayout(self)
-        
-        title_label = QLabel("Apply Custom EDID System-wide")
-        title_label.setStyleSheet("font-size: 16px; font-weight: bold; color: #52a3ff;")
-        main_layout.addWidget(title_label)
-        
-        desc_label = QLabel(
-            f"To force the custom EDID on <b>{self.connector}</b>, Linux requires the modified EDID "
-            "binary to be loaded by the kernel at boot. This is done via <b>KMS (Kernel Mode Setting)</b> "
-            "and requires copying the file, updating your initramfs configuration, and adding kernel command line options."
+    def _build_ui(self) -> None:
+        layout = QVBoxLayout(self)
+        layout.setSpacing(14)
+
+        title = QLabel("Install this override at early boot")
+        title.setObjectName("pageTitle")
+        layout.addWidget(title)
+        distro, builder = detect_initramfs_tool()
+        environment = QLabel(f"{distro} · {builder}")
+        environment.setObjectName("statusPill")
+        layout.addWidget(environment, alignment=Qt.AlignmentFlag.AlignLeft)
+
+        explanation = QLabel(
+            "LCRU installs the EDID under /usr/lib/firmware/edid and adds it to the "
+            "active initramfs builder. Existing configuration is kept in a dedicated "
+            "LCRU hook or drop-in. You still need to add the boot parameter shown below."
         )
-        desc_label.setWordWrap(True)
-        main_layout.addWidget(desc_label)
-        
-        # Tabs for options
-        self.tabs = QTabWidget()
-        
-        # Tab 1: Automated Apply
-        auto_widget = QWidget()
-        auto_layout = QVBoxLayout(auto_widget)
-        
-        auto_desc = QLabel(
-            "<b>Option 1: Apply Automatically (Polkit / pkexec)</b><br><br>"
-            "This will run the LCRU system configuration script directly. The system will prompt you for "
-            "your administrator password to write files to <i>/usr/lib/firmware/edid/</i>, "
-            "update <i>/etc/mkinitcpio.conf</i>, and run <i>mkinitcpio -P</i>."
+        explanation.setWordWrap(True)
+        explanation.setObjectName("dialogHint")
+        layout.addWidget(explanation)
+
+        tabs = QTabWidget()
+        layout.addWidget(tabs, 1)
+
+        automatic = QWidget()
+        auto_layout = QVBoxLayout(automatic)
+        auto_title = QLabel("Automatic installation")
+        auto_title.setObjectName("sectionTitle")
+        auto_layout.addWidget(auto_title)
+        auto_text = QLabel(
+            "Uses Polkit to request administrator access, validates the EDID, creates a "
+            "recoverable backup when appropriate, and rebuilds all installed initramfs images."
         )
-        auto_desc.setWordWrap(True)
-        auto_layout.addWidget(auto_desc)
-        auto_layout.addStretch()
-        
-        self.apply_btn = QPushButton("Apply System-wide Instantly")
-        self.apply_btn.setStyleSheet("background-color: #1e3d59; color: white; padding: 10px; font-weight: bold;")
+        auto_text.setWordWrap(True)
+        auto_layout.addWidget(auto_text)
+        self.output = QTextEdit()
+        self.output.setReadOnly(True)
+        self.output.setPlaceholderText("Installer output will appear here…")
+        self.output.setObjectName("console")
+        auto_layout.addWidget(self.output, 1)
+        self.apply_btn = QPushButton("Install with administrator access")
+        self.apply_btn.setObjectName("primaryButton")
         self.apply_btn.clicked.connect(self.run_apply_automatically)
         auto_layout.addWidget(self.apply_btn)
-        
-        self.tabs.addTab(auto_widget, "Automatic Apply")
-        
-        # Tab 2: Export script
-        script_widget = QWidget()
-        script_layout = QVBoxLayout(script_widget)
-        
-        script_desc = QLabel(
-            "<b>Option 2: Save Installer Script</b><br><br>"
-            "Generate a custom standalone bash installer script containing your EDID. "
-            "You can save it, inspect it in a text editor to verify what files are written, "
-            "and run it manually using:<br>"
-            "<font color='#55ff55'><b>chmod +x apply_edid.sh && sudo ./apply_edid.sh</b></font>"
-        )
-        script_desc.setWordWrap(True)
-        script_layout.addWidget(script_desc)
-        script_layout.addStretch()
-        
-        self.save_script_btn = QPushButton("Generate and Save Installer Script (.sh)...")
-        self.save_script_btn.clicked.connect(self.save_installer_script)
-        script_layout.addWidget(self.save_script_btn)
-        
-        self.tabs.addTab(script_widget, "Save Script")
-        
-        # Tab 3: Manual instructions / script text
-        manual_widget = QWidget()
-        manual_layout = QVBoxLayout(manual_widget)
-        
-        manual_desc = QLabel("<b>Option 3: Manual timings & script preview</b>")
-        manual_layout.addWidget(manual_desc)
-        
-        self.text_preview = QTextEdit()
-        self.text_preview.setReadOnly(True)
-        self.text_preview.setText(self.script_content)
-        self.text_preview.setStyleSheet("font-family: monospace; background-color: #1b1b1b; color: #dcdcdc;")
-        manual_layout.addWidget(self.text_preview)
-        
-        self.tabs.addTab(manual_widget, "Preview Script & Info")
-        
-        main_layout.addWidget(self.tabs)
-        
-        # Kernel parameter reminder at bottom
-        reminder_box = QGroupBox("CRITICAL: Boot Parameter Required")
-        reminder_layout = QVBoxLayout(reminder_box)
-        
-        param_text = (
-            "After applying, you <b>MUST</b> add this boot parameter to your bootloader configuration "
-            "(e.g., GRUB, systemd-boot) to load the EDID:<br><br>"
-            f"<font color='#ffaa33'><b>drm.edid_firmware={self.connector}:edid/cru_{self.connector}.bin video={self.connector}:e</b></font>"
-        )
-        reminder_label = QLabel(param_text)
-        reminder_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        reminder_label.setWordWrap(True)
-        reminder_layout.addWidget(reminder_label)
-        main_layout.addWidget(reminder_box)
-        
-        # Close button
-        bottom_layout = QHBoxLayout()
-        close_btn = QPushButton("Close")
-        close_btn.clicked.connect(self.close)
-        bottom_layout.addStretch()
-        bottom_layout.addWidget(close_btn)
-        main_layout.addLayout(bottom_layout)
-
-    def save_installer_script(self):
-        home_path = os.path.expanduser("~")
-        file_path, _ = QFileDialog.getSaveFileName(
-            self, "Save LCRU Installer Script", 
-            os.path.join(home_path, f"apply_cru_{self.connector}.sh"), 
-            "Shell Scripts (*.sh)"
-        )
-        
-        if file_path:
-            try:
-                with open(file_path, "w") as f:
-                    f.write(self.script_content)
-                os.chmod(file_path, 0o755)
-                QMessageBox.information(
-                    self, "Script Saved", 
-                    f"Installer script successfully saved to:\n{file_path}\n\n"
-                    f"To execute it, run in terminal:\nsudo {file_path}"
-                )
-            except Exception as e:
-                QMessageBox.critical(self, "Save Error", f"Could not save script file:\n{str(e)}")
-
-    def run_apply_automatically(self):
-        # We write script to a temp file, then call pkexec to run bash on it
-        temp_fd, temp_path = tempfile.mkstemp(suffix=".sh")
-        try:
-            with os.fdopen(temp_fd, "w") as f:
-                f.write(self.script_content)
-            os.chmod(temp_path, 0o755)
-            
-            # Execute using pkexec
-            # pkexec runs the script as root, prompting GUI authentication
-            cmd = ["pkexec", "/bin/bash", temp_path]
-            
+        if platform.system() != "Linux" or shutil.which("pkexec") is None:
             self.apply_btn.setEnabled(False)
-            self.apply_btn.setText("Applying changes (waiting for auth)...")
-            
-            # Use subprocess to run
-            process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            stdout, stderr = process.communicate()
-            
-            if process.returncode == 0:
-                QMessageBox.information(
-                    self, "Success", 
-                    f"LCRU has successfully applied your custom EDID for {self.connector}!\n\n"
-                    "Step 1: The binary has been written to firmware directory.\n"
-                    "Step 2: Initramfs has been regenerated.\n\n"
-                    "Step 3: IMPORTANT! Ensure you have the boot parameter added to your kernel command line:\n"
-                    f"drm.edid_firmware={self.connector}:edid/cru_{self.connector}.bin video={self.connector}:e\n\n"
-                    "Please reboot your system to apply modifications."
-                )
-            else:
-                # Check if user cancelled or command failed
-                if "pkexec" in stderr or "polkit" in stderr or not stdout:
-                    QMessageBox.warning(
-                        self, "Authentication Failed or Cancelled", 
-                        "The application could not get administrative permissions. "
-                        "Please use Option 2 (Save Script) and run it manually in the terminal."
-                    )
-                else:
-                    QMessageBox.critical(
-                        self, "Execution Error", 
-                        f"The configuration script encountered an error (code {process.returncode}):\n{stderr}\n{stdout}"
-                    )
-        except Exception as e:
-            QMessageBox.critical(self, "System Error", f"Failed to run installer:\n{str(e)}")
-        finally:
-            # Clean up temp file
-            if os.path.exists(temp_path):
-                try:
-                    os.remove(temp_path)
-                except Exception:
-                    pass
-            self.apply_btn.setEnabled(True)
-            self.apply_btn.setText("Apply System-wide Instantly")
+            self.apply_btn.setToolTip("Automatic installation is available on Linux with pkexec.")
+            preview_note = QLabel(
+                "Automatic apply is disabled on this computer. Export the script now "
+                "and run it on the target Linux machine."
+            )
+            preview_note.setObjectName("warningCard")
+            preview_note.setWordWrap(True)
+            auto_layout.insertWidget(2, preview_note)
+        tabs.addTab(automatic, "Automatic")
+
+        export_tab = QWidget()
+        export_layout = QVBoxLayout(export_tab)
+        export_title = QLabel("Portable installer script")
+        export_title.setObjectName("sectionTitle")
+        export_layout.addWidget(export_title)
+        export_description = QLabel(
+            "Save a standalone shell script containing this EDID. It supports mkinitcpio, "
+            "initramfs-tools, dracut, and booster, and can be audited before running it."
+        )
+        export_description.setWordWrap(True)
+        export_layout.addWidget(export_description)
+        export_layout.addStretch()
+        save_button = QPushButton("Save portable installer…")
+        save_button.clicked.connect(self.save_installer_script)
+        export_layout.addWidget(save_button)
+        tabs.addTab(export_tab, "Export script")
+
+        preview_tab = QWidget()
+        preview_layout = QVBoxLayout(preview_tab)
+        preview = QTextEdit()
+        preview.setReadOnly(True)
+        preview.setPlainText(self.script_content)
+        preview.setObjectName("console")
+        preview_layout.addWidget(preview)
+        tabs.addTab(preview_tab, "Review script")
+
+        parameter_box = QGroupBox("Required boot parameter")
+        parameter_layout = QVBoxLayout(parameter_box)
+        parameter = QLabel(self.boot_parameter)
+        parameter.setObjectName("codeValue")
+        parameter.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        parameter.setWordWrap(True)
+        parameter_layout.addWidget(parameter)
+        warning = QLabel(
+            "Keep a known-good boot entry available. An unsupported timing can produce "
+            "a blank screen until the override is removed."
+        )
+        warning.setObjectName("dialogHint")
+        warning.setWordWrap(True)
+        parameter_layout.addWidget(warning)
+        layout.addWidget(parameter_box)
+
+        bottom = QHBoxLayout()
+        bottom.addStretch()
+        close = QPushButton("Close")
+        close.clicked.connect(self.close)
+        bottom.addWidget(close)
+        layout.addLayout(bottom)
+
+    def save_installer_script(self) -> None:
+        suggested = os.path.join(os.path.expanduser("~"), f"install_lcru_{self.connector}.sh")
+        file_path, _ = QFileDialog.getSaveFileName(
+            self, "Save portable LCRU installer", suggested, "Shell scripts (*.sh)"
+        )
+        if not file_path:
+            return
+        try:
+            with open(file_path, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(self.script_content)
+            os.chmod(file_path, 0o755)
+        except OSError as error:
+            QMessageBox.critical(self, "Could not save installer", str(error))
+            return
+        QMessageBox.information(
+            self,
+            "Installer saved",
+            f"Saved to:\n{file_path}\n\nRun it on Linux with:\nsudo {file_path}",
+        )
+
+    def run_apply_automatically(self) -> None:
+        if self.process is not None:
+            return
+        descriptor, self.temp_path = tempfile.mkstemp(prefix="lcru-", suffix=".sh")
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(self.script_content)
+            os.chmod(self.temp_path, 0o700)
+        except OSError as error:
+            self._cleanup_temp()
+            QMessageBox.critical(self, "Could not prepare installer", str(error))
+            return
+
+        self.output.clear()
+        self.output.append("Waiting for administrator authentication…")
+        self.apply_btn.setEnabled(False)
+        self.apply_btn.setText("Installing…")
+        self.process = QProcess(self)
+        self.process.setProgram("pkexec")
+        self.process.setArguments(["/bin/sh", self.temp_path])
+        self.process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self.process.readyReadStandardOutput.connect(self._read_process_output)
+        self.process.finished.connect(self._process_finished)
+        self.process.errorOccurred.connect(self._process_error)
+        self.process.start()
+
+    def _read_process_output(self) -> None:
+        if self.process is None:
+            return
+        text = bytes(self.process.readAllStandardOutput()).decode("utf-8", errors="replace")
+        if text:
+            self.output.moveCursor(QTextCursor.MoveOperation.End)
+            self.output.insertPlainText(text)
+
+    def _process_finished(self, exit_code: int, _status) -> None:
+        self._read_process_output()
+        success = exit_code == 0
+        self._cleanup_process()
+        if success:
+            QMessageBox.information(
+                self,
+                "Override installed",
+                "The EDID was installed and the initramfs was rebuilt successfully. "
+                "Add the displayed boot parameter before rebooting.",
+            )
+        else:
+            QMessageBox.critical(
+                self,
+                "Installation did not complete",
+                f"The installer exited with code {exit_code}. Review the complete output "
+                "in this window; no success was assumed.",
+            )
+
+    def _process_error(self, _error) -> None:
+        if self.process is None:
+            return
+        message = self.process.errorString()
+        self.output.append(f"\nCould not start installer: {message}")
+        self._cleanup_process()
+        QMessageBox.critical(self, "Could not start installer", message)
+
+    def _cleanup_temp(self) -> None:
+        if self.temp_path and os.path.exists(self.temp_path):
+            try:
+                os.remove(self.temp_path)
+            except OSError:
+                pass
+        self.temp_path = None
+
+    def _cleanup_process(self) -> None:
+        if self.process is not None:
+            self.process.deleteLater()
+        self.process = None
+        self._cleanup_temp()
+        self.apply_btn.setEnabled(
+            platform.system() == "Linux" and shutil.which("pkexec") is not None
+        )
+        self.apply_btn.setText("Install with administrator access")
+
+    def closeEvent(self, event) -> None:
+        if self.process is not None and self.process.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.warning(
+                self,
+                "Installation is running",
+                "Wait for the initramfs rebuild to finish before closing this window.",
+            )
+            event.ignore()
+            return
+        self._cleanup_temp()
+        super().closeEvent(event)

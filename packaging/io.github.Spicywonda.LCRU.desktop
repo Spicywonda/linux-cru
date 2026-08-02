@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=LCRU
+GenericName=Custom Resolution Utility
+Comment=Edit EDID data and prepare Linux KMS display overrides
+Exec=lcru
+Icon=lcru
+Terminal=false
+Categories=Settings;HardwareSettings;Utility;
+Keywords=EDID;display;resolution;monitor;KMS;
