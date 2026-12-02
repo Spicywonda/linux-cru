@@ -82,7 +82,7 @@ connectors. System installation is disabled because KMS overrides are a Linux fe
 3. Export the result as a backup before applying it.
 4. Select **Apply system-wide** and review the generated script.
 5. Run the automatic Polkit installation or save the portable script.
-6. Add the exact boot parameter shown by LCRU to the bootloader.
+6. Check the installation result. If manual boot configuration is required, add the displayed parameter.
 7. Keep a fallback boot entry, reboot, and verify the kernel log.
 
 Example parameter:
@@ -99,12 +99,12 @@ dmesg | grep -iE 'edid|firmware'
 
 ## Bootloader notes
 
-LCRU displays the complete parameter but does not rewrite the bootloader automatically.
-That separation keeps an existing recovery entry intact.
+After the initramfs rebuild, the installer attempts to configure the active boot entry.
 
-- **GRUB:** add the parameter to `GRUB_CMDLINE_LINUX_DEFAULT`, then run the regeneration
-  command provided by your distribution (`update-grub` or `grub-mkconfig`).
-- **systemd-boot:** append it to the `options` line in the selected loader entry.
+- **Debian-family GRUB** uses a dedicated `/etc/default/grub.d/99-lcru-edid.cfg` file. LCRU generates a temporary configuration and checks for the current kernel and requested options before replacing `/boot/grub/grub.cfg`. It saves the original as `grub.cfg.lcru-backup`.
+- **systemd-boot** updates the selected Type 1 entry when the EFI variables identify it and its file contains a Linux kernel and one explicit options line. Its original is saved alongside it with the suffix `.conf.lcru-backup`.
+- **Manual configuration** is needed for conflicting parameters, unrecognized boot setups, and unsupported entry formats. In this case the portable installer prints the parameter and exits with status 3 after preparing the firmware. For GRUB, append the parameter to the default kernel options and regenerate the configuration. For systemd-boot, append it to the appropriate entry’s options.
+
 - **Limine:** append it to the kernel command line for the selected entry.
 - **UKI:** rebuild the unified kernel image using the tool that owns it after updating
   its kernel command-line configuration.
@@ -119,15 +119,15 @@ The standalone script is always visible before execution. It:
 4. rebuilds all applicable initramfs images;
 5. exits with an error if no supported builder is available.
 
-It does **not** edit GRUB, systemd-boot, Limine, GPU driver settings, or kernel command
-lines. It never reports success when the initramfs step was skipped.
+The final result indicates whether the boot entry is ready or needs manual configuration.
+Restart the computer when ready to test the selected display.
 
 ## Recovery
 
 If the display is blank after reboot:
 
 1. boot the fallback entry without `drm.edid_firmware=...`;
-2. remove the parameter from the normal entry;
+2. for automatic GRUB installs, remove the LCRU drop-in and run `update-grub`. For systemd-boot, remove the two added options or restore the saved entry. For a manual install, remove the options from your boot configuration;
 3. remove the matching file from `/usr/lib/firmware/edid/` and the LCRU-owned builder
    hook/drop-in;
 4. rebuild the initramfs again.

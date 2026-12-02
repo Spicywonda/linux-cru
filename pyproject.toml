@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "linux-cru"
-version = "2.0.0"
+version = "2.1.0"
 description = "A safe EDID editor and KMS override assistant for modern Linux desktops"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -37,7 +37,7 @@ Source = "https://github.com/Spicywonda/linux-cru"
 lcru = "app:main"
 
 [tool.setuptools]
-py-modules = ["app", "edid_parser", "system_utils", "timing_calculator"]
+py-modules = ["app", "boot_config", "edid_parser", "system_utils", "timing_calculator"]
 include-package-data = true
 
 [tool.setuptools.packages.find]

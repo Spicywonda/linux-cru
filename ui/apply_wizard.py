@@ -64,7 +64,7 @@ class ApplyWizard(QDialog):
         explanation = QLabel(
             "LCRU installs the EDID under /usr/lib/firmware/edid and adds it to the "
             "active initramfs builder. Existing configuration is kept in a dedicated "
-            "LCRU hook or drop-in. You still need to add the boot parameter shown below."
+            "LCRU hook or drop-in. The installer also configures supported GRUB and systemd-boot entries."
         )
         explanation.setWordWrap(True)
         explanation.setObjectName("dialogHint")
@@ -130,6 +130,8 @@ class ApplyWizard(QDialog):
         preview.setObjectName("console")
         preview_layout.addWidget(preview)
         tabs.addTab(preview_tab, "Review script")
+        if not self.apply_btn.isEnabled():
+            tabs.setCurrentWidget(export_tab)
 
         parameter_box = QGroupBox("Required boot parameter")
         parameter_layout = QVBoxLayout(parameter_box)
@@ -210,15 +212,19 @@ class ApplyWizard(QDialog):
 
     def _process_finished(self, exit_code: int, _status) -> None:
         self._read_process_output()
-        success = exit_code == 0
+        success = exit_code == 0 and _status == QProcess.ExitStatus.NormalExit
         self._cleanup_process()
         if success:
             QMessageBox.information(
                 self,
                 "Override installed",
                 "The EDID was installed and the initramfs was rebuilt successfully. "
-                "Add the displayed boot parameter before rebooting.",
+                "The boot entry is configured. Reboot when ready.",
             )
+        elif (exit_code == 3 and _status == QProcess.ExitStatus.NormalExit
+              and "[LCRU] Manual boot configuration required." in self.output.toPlainText()):
+            QMessageBox.information(self, "Boot configuration needed",
+                                    "Firmware is ready. Add the displayed parameter to your boot entry before rebooting.")
         else:
             QMessageBox.critical(
                 self,
@@ -252,6 +258,10 @@ class ApplyWizard(QDialog):
             platform.system() == "Linux" and shutil.which("pkexec") is not None
         )
         self.apply_btn.setText("Install with administrator access")
+
+    def reject(self) -> None:
+        if self.process is None:
+            super().reject()
 
     def closeEvent(self, event) -> None:
         if self.process is not None and self.process.state() != QProcess.ProcessState.NotRunning:

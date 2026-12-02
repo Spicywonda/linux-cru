@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import base64
 import glob
+import inspect
 import os
 import platform
 import re
 import shutil
+
+import boot_config
 
 CONNECTOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
@@ -26,8 +29,10 @@ def detect_monitors() -> list[dict]:
     """Return DRM connectors without collapsing same-named ports on two GPUs."""
 
     drm_path = "/sys/class/drm"
-    if platform.system() != "Linux" or not os.path.isdir(drm_path):
+    if platform.system() != "Linux":
         return get_mock_monitors()
+    if not os.path.isdir(drm_path):
+        return []
 
     monitors: list[dict] = []
     for path in sorted(glob.glob(os.path.join(drm_path, "card*-*"))):
@@ -162,7 +167,9 @@ def generate_apply_script(connector: str, edid_bytes: bytes, card: str = "") -> 
     if not CONNECTOR_RE.fullmatch(connector):
         raise ValueError(f"unsafe DRM connector name: {connector!r}")
     _validate_edid_bytes(edid_bytes)
-    suffix = f"_{card}" if card and CONNECTOR_RE.fullmatch(card) else ""
+    if card and not CONNECTOR_RE.fullmatch(card):
+        raise ValueError("Invalid DRM card identifier")
+    suffix = f"_{card}" if card else ""
     filename = f"lcru_{connector}{suffix}.bin"
     firmware_path = f"/usr/lib/firmware/edid/{filename}"
     encoded = base64.b64encode(edid_bytes).decode("ascii")
@@ -185,6 +192,10 @@ log() {{ printf '%s\n' "[LCRU] $*"; }}
 fail() {{ printf '%s\n' "[LCRU] ERROR: $*" >&2; exit 1; }}
 
 [ "$(id -u)" -eq 0 ] || fail 'Run this installer as root (sudo or pkexec).'
+[ "$(uname -s)" = Linux ] || fail 'This installer requires Linux.'
+command -v flock >/dev/null 2>&1 || fail 'Install util-linux (flock) before continuing.'
+exec 9>/run/lcru-install.lock
+flock -n 9 || fail 'Another LCRU installation is running.'
 command -v base64 >/dev/null 2>&1 || fail 'The base64 utility is required.'
 command -v install >/dev/null 2>&1 || fail 'The install utility is required.'
 
@@ -261,7 +272,7 @@ for index, line in enumerate(lines):
         break
 else:
     lines.append('extra_files: ' + firmware)
-path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+path.write_text('\\n'.join(lines) + '\\n', encoding='utf-8')
 LCRU_PY
     if [ -x /usr/lib/booster/regenerate_images ]; then
         /usr/lib/booster/regenerate_images
@@ -276,7 +287,18 @@ fi
 trap - EXIT HUP INT TERM
 cleanup
 log "Success: rebuilt initramfs with $BUILDER."
-log 'Add this exact parameter to your bootloader, then reboot:'
-printf '\n  %s\n\n' "$BOOT_PARAMETER"
-log 'Keep a known-good boot entry available in case the display rejects the mode.'
+if command -v python3 >/dev/null 2>&1; then
+    status=0
+    python3 - "$BOOT_PARAMETER" <<'LCRU_BOOT' || status=$?
+{inspect.getsource(boot_config)}
+LCRU_BOOT
+    case "$status" in
+        0) log 'Boot configuration ready. Reboot to test the override.'; exit 0 ;;
+        3) : ;;
+        *) fail 'Boot configuration failed. Review the output before rebooting.' ;;
+    esac
+fi
+log 'Manual boot configuration required. Add this parameter before rebooting:'
+printf '%s\n' "$BOOT_PARAMETER"
+exit 3
 """

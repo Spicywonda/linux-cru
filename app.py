@@ -11,7 +11,7 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName("Linux Custom Resolution Utility")
     app.setApplicationDisplayName("LCRU")
-    app.setApplicationVersion("2.0.0")
+    app.setApplicationVersion("2.1.0")
     app.setOrganizationName("Spicywonda")
     app.setStyle("Fusion")
     icon_candidates = (

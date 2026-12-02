@@ -110,9 +110,6 @@ class MainWindow(QMainWindow):
         title_column.addWidget(app_subtitle)
         header_layout.addLayout(title_column)
         header_layout.addStretch()
-        self.safety_badge = QLabel("SAFE EDITING · VALIDATED OUTPUT")
-        self.safety_badge.setObjectName("safetyBadge")
-        header_layout.addWidget(self.safety_badge)
         main_layout.addLayout(header_layout)
 
         # 1. Top Bar: Monitor Selection
@@ -122,6 +119,10 @@ class MainWindow(QMainWindow):
         self.monitor_combo = QComboBox()
         self.monitor_combo.currentIndexChanged.connect(self.on_monitor_changed)
         top_layout.addWidget(self.monitor_combo, 1)
+
+        refresh_btn = QPushButton("Rescan")
+        refresh_btn.clicked.connect(self.refresh_monitors)
+        top_layout.addWidget(refresh_btn)
 
         self.import_btn = QPushButton("Import...")
         self.import_btn.clicked.connect(self.import_edid)
@@ -138,6 +139,7 @@ class MainWindow(QMainWindow):
 
         # Monitor detail info label
         self.monitor_info_label = QLabel("No monitor selected")
+        self.monitor_info_label.setWordWrap(True)
         self.monitor_info_label.setObjectName("monitorInfo")
         main_layout.addWidget(self.monitor_info_label)
 
@@ -269,7 +271,9 @@ class MainWindow(QMainWindow):
         right_layout.addWidget(ext_group)
 
         columns_layout.addLayout(right_layout, 1)
-        main_layout.addLayout(columns_layout)
+        self.editor = QWidget()
+        self.editor.setLayout(columns_layout)
+        main_layout.addWidget(self.editor, 1)
 
         # 3. Footer
         footer_layout = QHBoxLayout()
@@ -445,22 +449,33 @@ class MainWindow(QMainWindow):
                 label += " · Preview"
             self.monitor_combo.addItem(label, idx)
 
-        self.monitor_combo.blockSignals(False)
-        if self.monitors:
-            self.monitor_combo.setCurrentIndex(0)
-            self.load_monitor(0)
-            self.export_btn.setEnabled(True)
-            self.apply_sys_btn.setEnabled(True)
-        else:
+        selected = None
+        if self.current_monitor:
+            for idx, monitor in enumerate(self.monitors):
+                if all(monitor.get(key) == self.current_monitor.get(key)
+                       for key in ("card", "connector")):
+                    selected = idx
+                    break
+        if selected is None and self.monitors:
+            selected = next((i for i, m in enumerate(self.monitors) if m["connected"]), 0)
+            for idx, monitor in enumerate(self.monitors):
+                if monitor["connected"] and monitor["edid_bytes"]:
+                    try:
+                        EDID(monitor["edid_bytes"])
+                    except ValueError:
+                        continue
+                    selected = idx
+                    break
+        if selected is not None:
+            self.monitor_combo.setCurrentIndex(selected)
+            if self.monitors[selected] != self.current_monitor:
+                self.load_monitor(selected)
+        elif self.current_monitor is not None or self.edid is None:
             self.current_monitor = None
             self.edid = None
-            self.monitor_info_label.setText(
-                "No active DRM connector with EDID data was found. You can still import "
-                "an EDID file."
-            )
-            self.export_btn.setEnabled(False)
-            self.reset_btn.setEnabled(False)
-            self.apply_sys_btn.setEnabled(False)
+            self.load_edid_to_ui()
+            self.monitor_info_label.setText("No DRM display found. Connect a monitor and rescan, or import an EDID file.")
+        self.monitor_combo.blockSignals(False)
 
     def load_monitor(self, idx):
         self.current_monitor = self.monitors[idx]
@@ -477,11 +492,7 @@ class MainWindow(QMainWindow):
                 )
             except Exception as e:
                 self.edid = None
-                self.detailed_list.clear()
-                self.standard_list.clear()
-                self.ext_list.clear()
-                self.export_btn.setEnabled(False)
-                self.apply_sys_btn.setEnabled(False)
+                self.load_edid_to_ui()
                 self.monitor_info_label.setText(
                     f"This connector returned an invalid EDID: {e}. "
                     "Import a verified EDID to continue."
@@ -492,22 +503,29 @@ class MainWindow(QMainWindow):
             self.monitor_info_label.setText("No EDID detected on connector. Loaded LCRU defaults.")
 
         self.load_edid_to_ui()
-        self.reset_btn.setEnabled(True)
-        self.export_btn.setEnabled(True)
-        self.apply_sys_btn.setEnabled(True)
 
     def on_monitor_changed(self, idx):
         if idx >= 0:
             self.load_monitor(idx)
 
     def load_edid_to_ui(self):
-        if not self.edid:
-            return
+        valid = self.edid is not None
+        self.editor.setEnabled(valid)
+        self.export_btn.setEnabled(valid)
+        self.apply_sys_btn.setEnabled(valid and self.current_monitor is not None)
+        self.reset_btn.setEnabled(valid and self.current_monitor is not None)
 
         # Clear lists
         self.detailed_list.clear()
         self.standard_list.clear()
         self.ext_list.clear()
+
+        if not valid:
+            for checkbox in self.est_checkboxes.values():
+                checkbox.blockSignals(True)
+                checkbox.setChecked(False)
+                checkbox.blockSignals(False)
+            return
 
         # 1. Load Detailed Resolutions
         # Keep track of list index map to the descriptors
@@ -825,13 +843,7 @@ class MainWindow(QMainWindow):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if reply == QMessageBox.StandardButton.Yes:
-            # reload from original connection bytes
-            raw_edid = self.current_monitor["edid_bytes"]
-            if len(raw_edid) > 0:
-                self.edid = EDID(raw_edid)
-            else:
-                self.edid = EDID()
-            self.load_edid_to_ui()
+            self.load_monitor(self.monitor_combo.currentIndex())
 
     def apply_system_wide(self):
         if self.current_monitor is None:

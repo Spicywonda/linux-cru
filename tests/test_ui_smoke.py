@@ -1,5 +1,8 @@
 import os
 import unittest
+from unittest.mock import patch
+
+import system_utils
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -30,6 +33,28 @@ class TestUISmoke(unittest.TestCase):
         self.assertEqual(window.windowTitle(), "LCRU - Linux Custom Resolution Utility")
         self.assertIsNotNone(window.centralWidget())
         window.close()
+
+    def test_invalid_display_disables_editor_and_actions(self):
+        monitor = dict(system_utils.get_mock_monitors()[0], edid_bytes=b"invalid")
+        with patch.object(system_utils, "detect_monitors", return_value=[monitor]):
+            window = MainWindow()
+            self.assertFalse(window.apply_sys_btn.isEnabled())
+            self.assertFalse(window.export_btn.isEnabled())
+            self.assertFalse(window.det_add_btn.isEnabled())
+            window.close()
+
+    def test_refresh_selects_valid_display_and_preserves_edits(self):
+        monitors = system_utils.get_mock_monitors()
+        monitors[0]["edid_bytes"] = b"invalid"
+        with patch.object(system_utils, "detect_monitors", return_value=monitors):
+            window = MainWindow()
+            self.assertEqual(window.monitor_combo.currentIndex(), 1)
+            edited = window.edid
+            monitors.reverse()
+            window.refresh_monitors()
+            self.assertEqual(window.monitor_combo.currentIndex(), 0)
+            self.assertIs(window.edid, edited)
+            window.close()
 
     def test_new_timing_uses_nominal_60_hz_reference(self):
         dialog = TimingDialog()
